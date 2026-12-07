@@ -8,14 +8,31 @@
 
 #import "RxTiny.h"
 #import <Hodor/HGCDext.h>
+#import <os/lock.h>
+#import <stdatomic.h>
+
+@interface NSObject (RxtInternal)
+- (void)rxt_addObserver:(RxtSignal *)observer;
+- (void)rxt_removeObserver:(RxtSignal *)observer;
+@end
+
 #pragma mark - 信号
 
-@interface RxtSignal ()
-@property (nonatomic) BOOL hasValue;
-@property (nonatomic) id value;
-@property (nonatomic) BOOL deaded;
-@property (nonatomic) BOOL willDealloc;
-@property (nonatomic) NSMutableSet<RxtSignal*> *subSignals;
+@interface RxtSignal () {
+@package
+    os_unfair_lock _lock;
+    NSArray<RxtSignal *> *_subSignals;
+#ifdef DEBUG
+    __weak RxtSignal *_upSignal;
+#endif
+}
+@property (atomic) BOOL hasValue;
+@property (atomic) id value;
+@property (atomic) BOOL deaded;
+@property (atomic) BOOL willDealloc;
+#ifdef DEBUG
+@property (atomic) BOOL hasDieWith;
+#endif
 // 已有实现，这里显式声明，供子类 RxtPause 使用
 - (void)push:(id)newValue;
 - (void)dispatch:(id)value;
@@ -25,8 +42,15 @@
 @property (nonatomic) RxtNextB nextb;
 @end
 
-@interface RxtFilter: RxtSignal
+@interface RxtFilter: RxtSignal {
+@package
+    id _lastValue;
+}
 @property (nonatomic) RxtFilterB filterb;
+@end
+
+@interface RxtNotificationObserver (Ref)
+- (id)ref;
 @end
 
 @interface RxtMap: RxtSignal
@@ -51,45 +75,61 @@
     return o;
 }
 
+- (instancetype)init {
+    self = [super init];
+    if (self) _lock = OS_UNFAIR_LOCK_INIT;
+    return self;
+}
+
 - (void)dealloc
 {
     _willDealloc = YES;
 }
-- (NSMutableSet<RxtSignal*> *)subSignals {
-    if (!_subSignals) _subSignals = [NSMutableSet new];
-    return _subSignals;
+
+- (void)_push:(id)value update:(BOOL)update {
+    if (self.willDealloc || self.deaded) return;
+    os_unfair_lock_lock(&_lock);
+    if (self.willDealloc || self.deaded) { os_unfair_lock_unlock(&_lock); return; }
+    if (update) { self.value = value; self.hasValue = YES; }
+    NSArray<RxtSignal *> *subs = _subSignals;
+    os_unfair_lock_unlock(&_lock);
+    for (RxtSignal *signal in subs) [self dispatchOne:signal value:value];
 }
 
-- (void)push:(id)newValue {
-    if (self.willDealloc) return;
-    if (self.deaded) return;
-    self.value = newValue;
-    self.hasValue = YES;
-    [self dispatch:newValue];
-}
+- (void)push:(id)newValue { [self _push:newValue update:YES]; }
 - (id)outputValue {
-    return self.value;
+    os_unfair_lock_lock(&_lock); id v = self.value; os_unfair_lock_unlock(&_lock); return v;
 }
-- (void)dispatch:(id)value {
-    if (self.willDealloc) return;
-    if (self.deaded) return;
-    for (RxtSignal *signal in self.subSignals) {
-        [self dispatchOne:signal value:value];
-    }
-}
+- (void)dispatch:(id)value { [self _push:value update:NO]; }
 
 - (void)dispatchOne:(RxtSignal *)signal value:(id)value {
     [signal push:value];
 }
 - (RxtSignal *)addNext:(RxtSignal *)signal {
-    [self.subSignals addObject:signal];
-    if (!self.lazy && self.hasValue) {
-        [self dispatchOne:signal value:self.value];
+    if (!signal) return nil;
+#ifdef DEBUG
+    if (!signal->_upSignal) signal->_upSignal = self;
+#endif
+    os_unfair_lock_lock(&_lock);
+    if (self.willDealloc || self.deaded) { os_unfair_lock_unlock(&_lock); return signal; }
+    if (![_subSignals containsObject:signal]) {
+        _subSignals = _subSignals ? [_subSignals arrayByAddingObject:signal] : @[signal];
     }
+    BOOL replay = (!self.lazy && self.hasValue);
+    id replayVal = replay ? self.value : nil;
+    os_unfair_lock_unlock(&_lock);
+    if (replay) [self dispatchOne:signal value:replayVal];
     return signal;
 }
 - (void)unBind:(RxtSignal *)signal {
-    [self.subSignals removeObject:signal];
+    if (!signal) return;
+    os_unfair_lock_lock(&_lock);
+    if (_subSignals.count) {
+        NSMutableArray *arr = [_subSignals mutableCopy];
+        [arr removeObject:signal];
+        _subSignals = arr.count ? [arr copy] : nil;
+    }
+    os_unfair_lock_unlock(&_lock);
 }
 - (void (^)(id))push {
     return ^void (id newValue) {
@@ -102,8 +142,30 @@
         return n;
     };
 }
+#ifdef DEBUG
+- (void)_checkDieWithOwner:(nullable id)owner {
+    if ([self isKindOfClass:[RxtPropertyObserver class]] || [self isKindOfClass:[RxtNotificationObserver class]]) {
+        self.hasDieWith = YES;
+        return;
+    }
+    for (RxtSignal *c = _upSignal; c; c = c->_upSignal) {
+        if ([c isKindOfClass:[RxtPropertyObserver class]] || [c isKindOfClass:[RxtNotificationObserver class]]) {
+            id ref = [c isKindOfClass:[RxtPropertyObserver class]] ? ((RxtPropertyObserver *)c).ref : ((RxtNotificationObserver *)c).ref;
+            if (owner && ref == owner) {
+                c.hasDieWith = YES;
+                break;
+            }
+            NSAssert(c.hasDieWith || c.deaded || c.willDealloc, @"RxTiny: dieWith/dieAt 必须直接绑在源 rxo/rxn 上，不能只写在下游节点(%@)之后", NSStringFromClass(self.class));
+            break;
+        }
+    }
+}
+#endif
 - (RxtSignal *(^)(RxtSignal *))dieAt {
     return ^RxtSignal* (RxtSignal *n) {
+#ifdef DEBUG
+        [self _checkDieWithOwner:nil];
+#endif
         RxtNext *o = [RxtNext new];
         o.lazy = YES;
         __weak typeof(self) weakSelf = self;
@@ -119,27 +181,26 @@
 }
 - (RxtSignal *(^)(NSObject *obj))dieWith {
     return ^RxtSignal* (NSObject *obj) {
-        RxtNext *o = [RxtNext new];
-        o.lazy = YES;
-        __weak typeof(self) weakSelf = self;
-        [o setNextb:^(id v) {
-            __strong RxtSignal *so = weakSelf;
-            if (so) {
-                [so dispose];
-            }
-        }];
-        [obj.rxtDeallocSignal addNext:o];
-        return self;
+#ifdef DEBUG
+        [self _checkDieWithOwner:obj];
+#endif
+        return obj ? self.dieAt(obj.rxtDeallocSignal) : self;
     };
 }
 - (RxtSignal *(^)(void))die {
     return ^RxtSignal* () {
+#ifdef DEBUG
+        [self _checkDieWithOwner:nil];
+#endif
         [self dispose];
         return self;
     };
 }
 - (void)dispose {
     self.deaded = YES;
+    os_unfair_lock_lock(&_lock);
+    _subSignals = nil;
+    os_unfair_lock_unlock(&_lock);
 }
 - (RxtSignal *(^)(RxtNextB))next {
     return ^RxtSignal* (RxtNextB nb) {
@@ -178,7 +239,6 @@
 @end
 
 @interface RxtFilter ()
-@property (atomic) id lastValue;
 @end
 
 @implementation RxtFilter
@@ -187,7 +247,6 @@
     if (self.deaded) return;
     if (self.filterb && !self.filterb(newValue)) return;
     [super push:newValue];
-    self.lastValue = newValue;
 }
 @end
 
@@ -227,31 +286,59 @@
     return res;
 }
 - (void)setup {
-    if (!self.observing) {
-        self.push([self.ref valueForKey:self.propertyName]);
-        [self.ref addObserver:self forKeyPath:self.propertyName options:NSKeyValueObservingOptionNew context:nil];
-        [((NSObject *)self.ref).rxtObservers addObject:self];
+    id target = self.ref;
+    NSString *prop = self.propertyName;
+    if (!target || !prop) return;
+    [self push:[target valueForKey:prop]];
+    [(NSObject *)target rxt_addObserver:self];
+    os_unfair_lock_lock(&_lock);
+    BOOL reg = (!self.observing && !self.willDealloc && !self.deaded);
+    if (reg) {
+        [target addObserver:self forKeyPath:prop options:NSKeyValueObservingOptionNew context:nil];
         self.observing = YES;
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (!reg) {
+        [(NSObject *)target rxt_removeObserver:self];
+    } else {
+#ifdef DEBUG
+        __weak typeof(self) ws = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (s && !s.willDealloc && !s.deaded && !s.hasDieWith) {
+                NSAssert(NO, @"RxTiny: rxo(%@, %@) 漏写 dieWith/dieAt，存在 KVO 泄漏风险", s.ref ? NSStringFromClass([s.ref class]) : @"(nil)", s.propertyName);
+            }
+        });
+#endif
     }
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context
 {
+    if (self.willDealloc || self.deaded) return;
     id value = change[NSKeyValueChangeNewKey];
     if ([value isKindOfClass:[NSNull class]]) value = nil;
     [self push:value];
 }
 - (void)unObserve {
-    if (self.observing) {
+    os_unfair_lock_lock(&_lock);
+    BOOL did = self.observing;
+    id target = nil;
+    if (did) {
         self.observing = NO;
-        [self.ref removeObserver:self forKeyPath:self.propertyName];
-        [((NSObject *)self.ref).rxtObservers removeObject:self];
+        target = self.ref;
+        self.ref = nil;
+        [target removeObserver:self forKeyPath:self.propertyName];
     }
+    os_unfair_lock_unlock(&_lock);
+    if (did && target) [(NSObject *)target rxt_removeObserver:self];
 }
 - (void)dealloc
 {
+    self.willDealloc = YES;
     [self unObserve];
 }
 - (void)dispose {
+    RxtPropertyObserver *keep = self; (void)keep;
     [super dispose];
     [self unObserve];
 }
@@ -283,27 +370,42 @@
     return self;
 }
 - (void)setup {
-    if (!self.observing) {
+    if (!self.notification) return;
+    id target = self.ref;
+    if (target) [(NSObject *)target rxt_addObserver:self];
+    os_unfair_lock_lock(&_lock);
+    BOOL reg = (!self.observing && !self.willDealloc && !self.deaded);
+    if (reg) {
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleNotification:) name:self.notification object:self.obj];
-        [((NSObject *)self.ref).rxtObservers addObject:self];
         self.observing = YES;
     }
+    os_unfair_lock_unlock(&_lock);
+    if (!reg && target) [(NSObject *)target rxt_removeObserver:self];
 }
 - (void)handleNotification:(NSNotification *)noti {
+    if (self.willDealloc || self.deaded) return;
     [self push:noti];
 }
 - (void)unObserve {
-    if (self.observing) {
+    os_unfair_lock_lock(&_lock);
+    BOOL did = self.observing;
+    id target = nil;
+    if (did) {
         self.observing = NO;
+        target = self.ref;
+        self.ref = nil;
         [[NSNotificationCenter defaultCenter] removeObserver:self];
-        [((NSObject *)self.ref).rxtObservers removeObject:self];
     }
+    os_unfair_lock_unlock(&_lock);
+    if (did && target) [(NSObject *)target rxt_removeObserver:self];
 }
 - (void)dealloc
 {
+    self.willDealloc = YES;
     [self unObserve];
 }
 - (void)dispose {
+    RxtNotificationObserver *keep = self; (void)keep;
     [super dispose];
     [self unObserve];
 }
@@ -474,7 +576,11 @@ RxtSignal* RxtMerge(NSArray *signals) {
         [o setFilterb:^BOOL(id value) {
             __strong RxtFilter *so = weakO;
             if (!so) return NO;
-            return (value != so.lastValue && ![value isEqual:so.lastValue]);
+            os_unfair_lock_lock(&so->_lock);
+            BOOL changed = (value != so->_lastValue && ![value isEqual:so->_lastValue]);
+            if (changed) so->_lastValue = value;
+            os_unfair_lock_unlock(&so->_lock);
+            return changed;
         }];
         return [self addNext:o];
     };
@@ -483,13 +589,9 @@ RxtSignal* RxtMerge(NSArray *signals) {
     return ^RxtSignal* (NSUInteger times) {
         RxtFilter *o = [RxtFilter new];
         o.lazy = YES;
-        __block unsigned int skiped = 0;
+        __block atomic_uint_fast64_t skiped = 0;
         [o setFilterb:^BOOL(id value) {
-            if (skiped >= times) return YES;
-            else {
-                skiped ++;
-                return NO;
-            }
+            return atomic_fetch_add(&skiped, 1) >= times;
         }];
         return [self addNext:o];
     };
@@ -578,18 +680,24 @@ RxtSignal* RxtMerge(NSArray *signals) {
 @implementation RxtPause
 
 - (void)push:(id)newValue {
-    if (self.willDealloc) return;
-    if (self.deaded) return;
+    if (self.willDealloc || self.deaded) return;
+    os_unfair_lock_lock(&_lock);
+    if (self.willDealloc || self.deaded) { os_unfair_lock_unlock(&_lock); return; }
     self.value = newValue;
     self.hasValue = YES;                            // 暂停期间也始终记末值
-    if (!self.paused) [self dispatch:newValue];     // 只有这一行受 paused 控制
+    NSArray<RxtSignal *> *subs = self.paused ? nil : _subSignals;
+    os_unfair_lock_unlock(&_lock);
+    for (RxtSignal *signal in subs) [self dispatchOne:signal value:newValue];
 }
 
 - (void)emit {
-    if (self.willDealloc) return;
-    if (self.deaded) return;
-    if (!self.hasValue) return;
-    [self dispatch:self.value];
+    if (self.willDealloc || self.deaded) return;
+    os_unfair_lock_lock(&_lock);
+    if (self.willDealloc || self.deaded || !self.hasValue) { os_unfair_lock_unlock(&_lock); return; }
+    id val = self.value;
+    NSArray<RxtSignal *> *subs = _subSignals;
+    os_unfair_lock_unlock(&_lock);
+    for (RxtSignal *signal in subs) [self dispatchOne:signal value:val];
 }
 
 @end

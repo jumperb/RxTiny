@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name = "RxTiny"
-  s.version = "1.3.2"
+  s.version = "1.4.0"
   s.summary = "A short description of RxTiny."
 
   s.description = <<-DESC
@@ -22,7 +22,7 @@ Pod::Spec.new do |s|
 
   s.requires_arc = true
   
-  s.ios.deployment_target = '8.0'
+  s.ios.deployment_target = '11.0'
   s.dependency 'Hodor'
   s.ios.source_files = 'Classes/*'  
 end

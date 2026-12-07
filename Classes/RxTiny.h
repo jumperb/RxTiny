@@ -55,7 +55,7 @@ typedef void (^RxtProcessB)(id v);
 @interface RxtPause: RxtSignal
 
 // NO = 放行（默认），YES = 暂停
-@property (nonatomic, assign) BOOL paused;
+@property (atomic, assign) BOOL paused;
 
 // 无视 paused，立即把当前末值派发一次（无末值则什么都不做）
 - (void)emit;
@@ -86,10 +86,14 @@ RxtSignal* RxtMerge(NSArray *nodes);
 #pragma mark - 快捷宏
 
 #define rxo(ref, propertyName) [RxtPropertyObserver object:ref property:((NO&&((void)ref.propertyName, NO))?nil:@#propertyName)]
+#define rxo_on(owner, ref, propertyName) rxo(ref, propertyName).dieWith(owner)
+#define rxo_self(ref, propertyName) rxo_on(self, ref, propertyName)
 #define rxp(ref, propertyName) [RxtProprtySubscriber object:ref property:((NO&&((void)ref.propertyName, NO))?nil:@#propertyName)]
 #define rxsp(ref, propertyName) [RxtProprtySubscriber object:ref property:((NO&&((void)ref.propertyName, NO))?nil:@#propertyName)].bindSingalDontUse
 #define rxmerge(...) RxtMerge(@[__VA_ARGS__])
 #define rxn(ref, notiName) [RxtNotificationObserver object:ref notification:notiName object:nil]
+#define rxn_on(owner, ref, notiName) rxn(ref, notiName).dieWith(owner)
+#define rxn_self(notiName) rxn_on(self, self, notiName)
 
 #pragma mark - 补充转换器
 

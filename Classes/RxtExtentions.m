@@ -9,8 +9,25 @@
 #import "RxtExtentions.h"
 #import "RxTiny.h"
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <Hodor/NSObject+ext.h>
 
+static os_unfair_lock rxt_shard_locks[32];
+static inline os_unfair_lock *rxt_lock_for(id obj) {
+    return &rxt_shard_locks[((uintptr_t)(__bridge void *)obj >> 4) & 31];
+}
+
+static inline id rxt_assoc(id obj, const void *key, id (^creator)(void)) {
+    os_unfair_lock *lock = rxt_lock_for(obj);
+    os_unfair_lock_lock(lock);
+    id res = objc_getAssociatedObject(obj, key);
+    if (!res && creator) {
+        res = creator();
+        objc_setAssociatedObject(obj, key, res, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    os_unfair_lock_unlock(lock);
+    return res;
+}
 
 @implementation NSObject (Rxt)
 
@@ -22,20 +39,32 @@ static const void *rxtObserversAddr = &rxtObserversAddr;
         [NSObject methodSwizzleWithClass:self origSEL:deallocSel overrideSEL:@selector(rxt_dealloc)];
     });
 }
+static inline void rxt_mutate_observers(id obj, BOOL create, void (^block)(NSMutableSet *observers)) {
+    if (create) [NSObject rxt_setup];
+    os_unfair_lock *lock = rxt_lock_for(obj);
+    os_unfair_lock_lock(lock);
+    NSMutableSet *res = objc_getAssociatedObject(obj, rxtObserversAddr);
+    if (!res && create) {
+        res = [NSMutableSet new];
+        objc_setAssociatedObject(obj, rxtObserversAddr, res, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (res && block) block(res);
+    os_unfair_lock_unlock(lock);
+}
 - (NSMutableSet<RxtPropertyObserver *> *)rxtObservers
 {
     [NSObject rxt_setup];
-    id res = objc_getAssociatedObject(self, rxtObserversAddr);
-    if (!res)
-    {
-        res = [NSMutableSet new];
-        objc_setAssociatedObject(self, rxtObserversAddr, res, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return res;
+    return rxt_assoc(self, rxtObserversAddr, ^{ return [NSMutableSet new]; });
 }
 - (NSMutableSet<RxtSignal *> *)_rxtObservers
 {
-    return objc_getAssociatedObject(self, rxtObserversAddr);
+    return rxt_assoc(self, rxtObserversAddr, nil);
+}
+- (void)rxt_addObserver:(RxtSignal *)observer {
+    if (observer) rxt_mutate_observers(self, YES, ^(NSMutableSet *s) { [s addObject:observer]; });
+}
+- (void)rxt_removeObserver:(RxtSignal *)observer {
+    if (observer) rxt_mutate_observers(self, NO, ^(NSMutableSet *s) { [s removeObject:observer]; });
 }
 - (RxtSignal *(^)(NSString *pp))rxtObserve {
     return ^RxtSignal* (NSString *pp) {
@@ -55,24 +84,34 @@ static const void *rxtObserversAddr = &rxtObserversAddr;
 }
 - (void)rxt_removeObserverWithProperty:(NSString *)property {
     NSMutableArray *needDelete = [NSMutableArray new];
-    for (RxtSignal *o in self.rxtObservers) {
-        if ([o isKindOfClass:[RxtPropertyObserver class]]) {
-            RxtPropertyObserver *o2 = (RxtPropertyObserver *)o;
-            if ([o2.propertyName isEqualToString:property]) {
-                [needDelete addObject:o2];
+    rxt_mutate_observers(self, NO, ^(NSMutableSet *observers) {
+        for (RxtSignal *o in observers) {
+            if ([o isKindOfClass:[RxtPropertyObserver class]] && [((RxtPropertyObserver *)o).propertyName isEqualToString:property]) {
+                [needDelete addObject:o];
             }
         }
-    }
+        for (RxtSignal *o in needDelete) {
+            [observers removeObject:o];
+        }
+    });
     for (RxtSignal *o in needDelete) {
-        [self.rxtObservers removeObject:o];
+        [o dispose];
     }
 }
 - (void)rxt_dealloc {
-    RxtSignal *signal = [self _rxtDeallocSignal];
+    RxtSignal *signal = objc_getAssociatedObject(self, rxtDeallocSignalAddr);
+    NSMutableSet *observers = objc_getAssociatedObject(self, rxtObserversAddr);
+    if (!signal && !observers) {
+        [self rxt_dealloc];
+        return;
+    }
+
     if (signal) signal.push(nil);
-    NSMutableSet *observers = [self _rxtObservers];
     if (observers) {
-        NSSet *set = [observers copy];
+        os_unfair_lock *lock = rxt_lock_for(self);
+        os_unfair_lock_lock(lock);
+        NSSet *set = observers.count ? [observers copy] : nil;
+        os_unfair_lock_unlock(lock);
         for (RxtSignal *ob in set) {
             [ob dispose];
         }
@@ -83,15 +122,10 @@ static const void *rxtObserversAddr = &rxtObserversAddr;
 static const void *rxtDeallocSignalAddr = &rxtDeallocSignalAddr;
 - (RxtSignal *)rxtDeallocSignal {
     [NSObject rxt_setup];
-    RxtSignal *o = objc_getAssociatedObject(self, rxtDeallocSignalAddr);
-    if (!o) {
-        o = [RxtSignal lazy];
-        objc_setAssociatedObject(self, rxtDeallocSignalAddr, o, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return o;
+    return rxt_assoc(self, rxtDeallocSignalAddr, ^{ return [RxtSignal lazy]; });
 }
 - (RxtSignal *)_rxtDeallocSignal {
-    return objc_getAssociatedObject(self, rxtDeallocSignalAddr);
+    return rxt_assoc(self, rxtDeallocSignalAddr, nil);
 }
 
 - (void)rxt_observeNotification:(NSString *)name object:(id)obj {
